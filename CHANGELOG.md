@@ -5,6 +5,17 @@ All notable changes to this crate are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Being
 pre-1.0, a breaking change moves the minor number: `0.1.x` to `0.2.0`.
 
+## 0.3.2 - 2026-12-14
+
+### Security
+
+Bumps dependencies against five advisories: `curve25519-dalek` to 5.1.0 per
+https://rustsec.org/advisories/RUSTSEC-2026-0620, and the versions carrying
+RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659, and
+RUSTSEC-2026-0675: `serde`, `serde_core`, and `serde_derive` to 1.0.230,
+`serde_json` to 1.0.157, `ecdsa` to 0.17.1, and `pin-project-lite` to
+0.2.19.
+
 ## 0.3.1 - 2026-11-23
 
 ### Security
