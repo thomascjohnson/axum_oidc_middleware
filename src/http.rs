@@ -3,7 +3,10 @@
 
 use std::time::Duration;
 
-/// Install `ring` as the process-wide rustls crypto provider.
+/// Install `aws-lc-rs` as the process-wide rustls crypto provider.
+///
+/// The provider prefers the hybrid post-quantum key exchange
+/// X25519MLKEM768, and falls back to classical groups for a peer without it.
 ///
 /// `reqwest` is built with the `rustls-no-provider` feature so that this
 /// workspace can pick its own crypto backend. That feature makes no provider
@@ -21,7 +24,7 @@ use std::time::Duration;
 fn install_crypto_provider() {
     // `install_default` fails only when a provider is already set. That is
     // success as far as we are concerned.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 /// Build the HTTP client used for OIDC discovery and JWKS fetching.

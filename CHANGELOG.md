@@ -5,6 +5,25 @@ All notable changes to this crate are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Being
 pre-1.0, a breaking change moves the minor number: `0.1.x` to `0.2.0`.
 
+## Unreleased
+
+### Changed — the crypto provider is now `aws-lc-rs`, with post-quantum key exchange
+
+rustls 0.23.48 deprecated its `ring` provider because `ring` has no
+post-quantum key exchange. `Authenticator::start` now installs
+`rustls::crypto::aws_lc_rs::default_provider()` instead, built with rustls's
+`prefer-post-quantum` feature, so TLS to an identity provider offers the hybrid
+X25519MLKEM768 group first and falls back to classical groups for a peer
+without it.
+
+- A host that already installs its own provider sees no change: the install is
+  still first-writer-wins.
+- A host that relied on this crate to install `ring` now gets `aws-lc-rs`. To
+  keep `ring`, install it before calling `start`.
+- `aws-lc-rs` builds a C library, `aws-lc-sys`. Building this crate now needs a
+  C compiler on the build machine, which `ring` also needed.
+- The minimum `rustls` is now 0.23.49.
+
 ## 0.3.2 - 2026-12-14
 
 ### Security

@@ -89,15 +89,16 @@ CI builds all three examples and runs the first two.
 
 ## Effects on the host process
 
-`Authenticator::start` installs `ring` as the process-wide default rustls crypto
-provider. This crate uses `reqwest` through `rustls-no-provider`, which selects
+`Authenticator::start` installs `aws-lc-rs` as the process-wide default rustls
+crypto provider, with the hybrid post-quantum key exchange X25519MLKEM768
+preferred. This crate uses `reqwest` through `rustls-no-provider`, which selects
 no backend. `reqwest::Client` panics at construction in a process that has no
 provider, and fetching a JWKS document is the first HTTPS request that most
 services make.
 
 `start` installs the provider once, at startup, and never on the request path.
-The install is idempotent and first-writer-wins: if you want `aws-lc-rs`, install
-it before you call `start`. The crate then uses your provider, including for its
+The install is idempotent and first-writer-wins: if you want another provider,
+such as `ring`, install it before you call `start`. The crate then uses your provider, including for its
 own JWKS fetch.
 
 Nothing else is global. `start` spawns no background task, and it reads no

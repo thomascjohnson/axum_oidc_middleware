@@ -73,8 +73,13 @@ reqwest = { version = "0.13.5", default-features = false, features = [
     "http2",
     "json",
 ] }
-rustls = { version = "0.23.46", default-features = false, features = [
-    "ring",
+# `aws_lc_rs` with `prefer-post-quantum` is rustls's own default backend. It
+# offers the hybrid X25519MLKEM768 key exchange first. `ring` has no
+# post-quantum key exchange, and rustls 0.23.48 deprecated its provider for
+# that reason.
+rustls = { version = "0.23.49", default-features = false, features = [
+    "aws_lc_rs",
+    "prefer-post-quantum",
     "std",
     "tls12",
     "logging",

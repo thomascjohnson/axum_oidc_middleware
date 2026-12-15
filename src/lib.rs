@@ -124,8 +124,8 @@
 //! One thing here reaches outside your router, and it is worth knowing before
 //! you embed this crate in a binary that has its own opinions about TLS.
 //!
-//! [`Authenticator::start`] installs `ring` as the **process-wide default rustls
-//! crypto provider**. `reqwest` is depended on here through `rustls-no-provider`,
+//! [`Authenticator::start`] installs `aws-lc-rs` as the **process-wide default
+//! rustls crypto provider**, with post-quantum key exchange preferred. `reqwest` is depended on here through `rustls-no-provider`,
 //! which selects no crypto backend at all, and `reqwest::Client` panics when
 //! nothing is in place by the time it is built. The JWKS request is the first
 //! HTTPS request most deployments make, so the crate owns that install rather
@@ -135,7 +135,7 @@
 //!
 //! - **First writer wins, and you are always the first writer.** The install is
 //!   idempotent and an already-installed provider is left in place. If your
-//!   binary prefers `aws-lc-rs`, install it before calling
+//!   binary prefers another provider, such as `ring`, install it before calling
 //!   [`Authenticator::start`] and this crate uses yours, including for its own
 //!   discovery and JWKS fetches.
 //! - **It happens at startup, never on the request path.** The provider is
