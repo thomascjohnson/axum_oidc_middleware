@@ -7,7 +7,9 @@ pre-1.0, a breaking change moves the minor number: `0.1.x` to `0.2.0`.
 
 ## Unreleased
 
-### Changed — the crypto provider is now `aws-lc-rs`, with post-quantum key exchange
+### Changed (breaking) — the crypto provider is now `aws-lc-rs`, with post-quantum key exchange
+
+This changes what the crate does to the host process, so it ships in `0.4.0`.
 
 rustls 0.23.48 deprecated its `ring` provider because `ring` has no
 post-quantum key exchange. `Authenticator::start` now installs
