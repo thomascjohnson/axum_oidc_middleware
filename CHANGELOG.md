@@ -5,11 +5,11 @@ All notable changes to this crate are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Being
 pre-1.0, a breaking change moves the minor number: `0.1.x` to `0.2.0`.
 
-## Unreleased
+## 0.4.0 - 2026-12-15
 
 ### Changed (breaking) — the crypto provider is now `aws-lc-rs`, with post-quantum key exchange
 
-This changes what the crate does to the host process, so it ships in `0.4.0`.
+This changes what the crate does to the host process, so the minor version moves.
 
 rustls 0.23.48 deprecated its `ring` provider because `ring` has no
 post-quantum key exchange. `Authenticator::start` now installs
