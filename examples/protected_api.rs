@@ -66,9 +66,11 @@ async fn main() {
     // (label, token, expected status, expected RFC 6750 `error` code,
     //  whether the response names the caller)
     //
-    // The two rejection codes differ on purpose. A request that sends no usable
-    // credential produces `invalid_request`. `invalid_token` means the crate
-    // checked a credential and rejected it.
+    // The three rejection codes differ on purpose. A request that sends no
+    // usable credential produces `invalid_request`. `invalid_token` means the
+    // crate checked a credential and rejected it. `insufficient_scope`, with a
+    // 403, means the token is genuine but for another API: a new token for the
+    // same client gets the same answer.
     let cases = [
         ("no credential", None, 401, Some("invalid_request"), false),
         (
@@ -81,8 +83,8 @@ async fn main() {
         (
             "token for another audience",
             Some(key.token(issuer.iss(), "someone-elses-api")),
-            401,
-            Some("invalid_token"),
+            403,
+            Some("insufficient_scope"),
             false,
         ),
         (

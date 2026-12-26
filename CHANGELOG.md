@@ -5,6 +5,79 @@ All notable changes to this crate are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Being
 pre-1.0, a breaking change moves the minor number: `0.1.x` to `0.2.0`.
 
+## Unreleased
+
+### Added (breaking) — `AuthError::AudienceNotAccepted`, a typed audience refusal
+
+A caller could not tell "a genuine token, but not for this API" from "a bad
+token" without reading the text of `AuthError::InvalidToken`. Both were the
+same variant. A caller that answers a real client of the issuer with `403` and
+a bad token with `401` had to match the message, and the message is not part of
+the API.
+
+The new variant is:
+
+```rust
+AuthError::AudienceNotAccepted {
+    issuer: Box<IssuerUrl>,   // the issuer whose key verified the signature
+    audiences: Vec<Audience>, // every `aud` the token named; empty if none
+    ..                        // the variant is `#[non_exhaustive]`
+}
+```
+
+The issuer is boxed because an inline `IssuerUrl` makes every
+`Result<_, AuthError>` larger (Clippy's `result_large_err`). The variant is
+`#[non_exhaustive]`, so only this crate builds it, a pattern needs `..`, and a
+later release can add a field without a breaking change.
+
+- The crate gives it only after the signature, the issuer, the expiry, and
+  `nbf` passed. So it always means "a genuine token from a trusted issuer, for
+  another audience". A token that is forged *and* for another audience is
+  still `InvalidToken`: the signature check comes first.
+- Both audience gates give it: the union of every issuer's audiences, and the
+  narrow set of the issuer that signed the token. The two gates now give the
+  same answer. To see which gate refused, compare `audiences` with
+  `Authenticator::all_audiences`.
+- A token with no `aud`, an empty `aud` array, or a `null` `aud` is refused as
+  before, now with this variant and an empty `audiences`. Before this release a
+  missing `aud` was refused before the expiry and issuer checks, as an
+  `InvalidToken`. `aud` is no longer a required claim in the `jsonwebtoken`
+  validation, so that the refusal can come after those checks. The token is
+  refused either way.
+- `Display` and `Debug` show the first three audiences and a count. `AuthError`
+  now has a hand-written `Debug` for that reason; every other variant prints as
+  before.
+- An issuer with no audience entry (a configuration that drifted from its
+  keys) is still `InvalidToken`. That is not a fact about the token.
+
+**Migration.** Match `AuthError::AudienceNotAccepted { .. }` where you matched
+the text `` `aud` does not name an accepted audience ``, `` is not an audience
+issuer ``, or `` required claim `aud` is missing ``. Those texts are gone.
+
+### Changed (breaking) — an audience refusal is `403 insufficient_scope`
+
+`AudienceNotAccepted` renders as `403 Forbidden` with
+`WWW-Authenticate: Bearer error=insufficient_scope, error_description="..."`.
+Every other variant renders as before.
+
+Why not `401 invalid_token`: RFC 6750 §3.1 says `invalid_token` tells the
+client to get a new token, and it pairs that code with `401`. The token is
+genuine, so a new token for the same client gets the same refusal, and a client
+that obeys the `401` loops through refresh or re-login. `insufficient_scope` is
+the code RFC 6750 pairs with `403`: the token is valid, and the request needs
+more than it grants. The client must change what it asks the issuer for, or
+which client it uses. Retrying does not help, and `retryable()` is `false`.
+
+A caller that relied on `401` for every refused token now sees `403` for this
+case, from both `require_auth` and `optional_auth`.
+
+### Changed (breaking) — `AuthError` is `#[non_exhaustive]`
+
+A new variant is a breaking change for an exhaustive `match`. This release
+breaks that once, and makes the enum `#[non_exhaustive]` so the next variant
+does not. A `match` on `AuthError` outside this crate now needs a wildcard arm.
+Treat an unknown variant as a refusal.
+
 ## 0.4.0 - 2026-12-15
 
 ### Changed (breaking) — the crypto provider is now `aws-lc-rs`, with post-quantum key exchange

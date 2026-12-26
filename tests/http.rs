@@ -254,9 +254,12 @@ async fn a_bad_token_is_401_invalid_token() {
 }
 
 #[tokio::test]
-async fn a_token_for_the_wrong_audience_is_401() {
+async fn a_token_for_the_wrong_audience_is_403_insufficient_scope() {
     // Proves the guard is live in the HTTP stack, not only in the library:
     // another service's correctly signed token does not open this door.
+    //
+    // The status is 403, not 401. The token is genuine, so a 401 would tell
+    // the client to get a new token, and the new token gets the same refusal.
     let key = TestKey::generate("k1");
     let server = TestServer::start(&key).await;
     let iss = server._stub.iss();
@@ -270,8 +273,22 @@ async fn a_token_for_the_wrong_audience_is_401() {
 
     assert_eq!(
         response.status(),
-        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
         "another service's audience must not authenticate here"
+    );
+    let challenge = response
+        .headers()
+        .get(reqwest::header::WWW_AUTHENTICATE)
+        .expect("a 403 for a token carries a challenge")
+        .to_str()
+        .expect("ASCII challenge");
+    assert!(
+        challenge.starts_with("Bearer error=insufficient_scope, error_description="),
+        "a genuine token for another audience is `insufficient_scope`, got {challenge:?}"
+    );
+    assert!(
+        challenge.contains("another-service"),
+        "the description names the audience the token carried: {challenge:?}"
     );
 }
 

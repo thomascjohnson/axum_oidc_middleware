@@ -14,7 +14,8 @@
 //! request.
 //!
 //! The case worth watching is `/hello` with a token that fails verification. A
-//! token that fails produces a `401`, not an anonymous pass. A route that can
+//! token that fails produces a refusal, not an anonymous pass. Here the token
+//! is for another audience, so the refusal is a `403`. A route that can
 //! answer both an attributed caller and an anonymous one must never fall back to
 //! "anonymous" because an attacker forged the token. That fallback is the
 //! downgrade this split exists to prevent.
@@ -60,7 +61,7 @@ async fn main() {
     let cases = [
         ("/hello", "none", None, 200, "anonymous"),
         ("/hello", "valid", Some(&good), 200, common::SUBJECT),
-        ("/hello", "wrong audience", Some(&forged), 401, ""),
+        ("/hello", "wrong audience", Some(&forged), 403, ""),
         ("/audit", "none", None, 401, ""),
         ("/audit", "valid", Some(&good), 200, common::SUBJECT),
     ];

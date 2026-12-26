@@ -25,11 +25,13 @@
 //! A token has to clear both, so what is accepted is only what the signing
 //! issuer itself named. The headline test therefore names an audience that *is*
 //! in the union. The union says yes, and only the issuer gate is left standing
-//! between issuer A's key and issuer B's API. Its refusal wording is asserted as
-//! well, because "refused" is not the finding. "Refused by the gate under test"
-//! is. Both gates answer `AuthError::InvalidToken`, so the variant alone cannot
-//! tell them apart, and a test that only verified the variant would pass with
-//! the hole wide open.
+//! between issuer A's key and issuer B's API. "Refused" is not the finding.
+//! "Refused by the gate under test" is. Both gates answer
+//! `AuthError::AudienceNotAccepted` with the same message, so neither the
+//! variant nor the text tells them apart. The headline test proves which gate
+//! refused another way: the same token shape at B's own issuer is accepted, so
+//! the union admits `AUD_B`, and only A's own list is left to refuse it. The
+//! unit tests in `src/validator.rs` pin each gate on its own.
 //!
 //! `azp` gets the same treatment for a sharper reason. A client id is unique
 //! within a realm, not across realms, so two trusted realms can each carry a
@@ -65,15 +67,12 @@ const AUD_OUTSIDE: &str = "someone-elses-api";
 const CLIENT: &str = "my-client";
 const OTHER_CLIENT: &str = "reporting-client";
 
-/// The wording of the per-issuer layer's refusal, inside
-/// [`Authenticator::authenticate`].
+/// The wording of an audience refusal that names audiences, from either
+/// audience gate.
 ///
-/// Matched as a string because *which gate refused* is the finding here. Both
-/// audience gates answer `InvalidToken`. Only the issuer gate says "is not an
-/// audience issuer `…` is trusted for". So without this, the headline tests
-/// would pass on a refusal by the union gate. That is a different gate, and the
-/// hole still open underneath.
-const PER_ISSUER_REFUSAL: &str = "is not an audience issuer";
+/// Used only to show that a refusal did *not* come from an audience gate. A
+/// refusal that must come from the signature check must not contain it.
+const AUDIENCE_REFUSAL: &str = "is not an audience issuer";
 
 /// Two trusted issuers, each with its own key and its own audience, behind one
 /// `Authenticator`.
@@ -213,6 +212,42 @@ async fn refusal(auth: &Authenticator, token: &str) -> AuthError {
     err
 }
 
+/// The refusal a genuine `token` for another audience earns, already shown to
+/// be [`AuthError::AudienceNotAccepted`] from `issuer`, naming `audience`.
+///
+/// The fields are checked because they are what a caller reads. The issuer is
+/// the one whose key signed the token, and so the one whose list was consulted.
+async fn audience_refusal(
+    auth: &Authenticator,
+    token: &str,
+    issuer: &str,
+    audience: &str,
+) -> AuthError {
+    let err = auth
+        .authenticate(token)
+        .await
+        .expect_err("expected this token to be refused");
+    match &err {
+        AuthError::AudienceNotAccepted {
+            issuer: refused_by,
+            audiences,
+            ..
+        } => {
+            assert_eq!(
+                refused_by.as_str(),
+                issuer,
+                "the refusal names the issuer whose key signed the token"
+            );
+            assert!(
+                audiences.iter().any(|aud| aud == audience),
+                "the refusal names the audience it refused: {err:?}"
+            );
+        }
+        other => panic!("expected a genuine token for another audience, got {other:?}"),
+    }
+    err
+}
+
 // ── The hole: one issuer cannot vouch for another's audience ─────────────────
 
 #[tokio::test]
@@ -234,31 +269,24 @@ async fn a_token_signed_by_issuer_a_is_refused_for_issuer_bs_audience() {
         .await
         .expect("issuer A's own token at issuer A's audience is accepted");
 
-    let err = refusal(
+    let err = audience_refusal(
         &h.auth,
         &h.key_a.sign(&token_claims(&h.iss_a, AUD_B, Some(CLIENT))),
+        &h.iss_a,
+        AUD_B,
     )
     .await;
     let reason = err.to_string();
-
     assert!(
-        reason.contains(PER_ISSUER_REFUSAL),
-        "must be refused by the issuer gate, not by the union gate — a union \
-         refusal would mean the issuer gate is the only thing working and this \
-         test proves nothing about the hole: {reason}"
-    );
-    assert!(
-        reason.contains(AUD_B),
-        "the refusal must name the audience it refused: {reason}"
-    );
-    assert!(
-        reason.contains(&h.iss_a),
-        "the refusal must name the issuer whose key signed it, since that is \
-         whose list was consulted: {reason}"
+        reason.contains(AUD_B) && reason.contains(&h.iss_a),
+        "the message names the audience and the issuer whose list was \
+         consulted: {reason}"
     );
 
     // And the same signature shape at B's own issuer is accepted: `AUD_B` really
-    // is servable, so the refusal above is about *which issuer* served it.
+    // is servable, so the refusal above is about *which issuer* served it. Both
+    // keys share one union gate, so this acceptance also proves the union gate
+    // admits `AUD_B`. The refusal above is therefore the issuer gate's.
     h.auth
         .authenticate(&h.key_b.sign(&token_claims(&h.iss_b, AUD_B, Some(CLIENT))))
         .await
@@ -267,31 +295,39 @@ async fn a_token_signed_by_issuer_a_is_refused_for_issuer_bs_audience() {
 
 #[tokio::test]
 async fn a_token_outside_every_audience_is_refused_at_the_union_not_the_issuer_gate() {
-    // Two refusals for two different reasons, told apart by wording.
+    // Two refusals by two different gates, with one answer.
     // `AUD_OUTSIDE` is named by no issuer, so it is not in the union and the
     // gate inside `decode` answers it; the issuer gate is never reached.
     // `AUD_B` from A *is* in the union, because B named it, so the issuer gate
-    // answers it. Both are `InvalidToken`. A deployment debugging a 401 needs to
-    // know which of the two it got: an audience nothing serves here at all, or
-    // one served by an issuer other than the one that signed the token.
+    // answers it. Both are the same fact to a caller: a genuine token from A,
+    // for an audience A is not trusted for here. So both give the same variant
+    // with the same fields. An operator who needs to know which gate refused
+    // compares the audiences with `Authenticator::all_audiences`.
     let h = two_issuers().await;
 
-    let outside = refusal(
+    let outside = audience_refusal(
         &h.auth,
         &h.key_a.sign(&h.key_a.claims(&h.iss_a, AUD_OUTSIDE)),
+        &h.iss_a,
+        AUD_OUTSIDE,
     )
     .await;
-    let reason = outside.to_string();
     assert!(
-        !reason.contains(PER_ISSUER_REFUSAL),
-        "an audience no issuer named must die at the union gate: {reason}"
+        !h.auth.all_audiences().iter().any(|aud| aud == AUD_OUTSIDE),
+        "the precondition: no issuer named this audience"
     );
 
-    let cross_issuer = refusal(&h.auth, &h.key_a.sign(&h.key_a.claims(&h.iss_a, AUD_B))).await;
-    assert!(
-        cross_issuer.to_string().contains(PER_ISSUER_REFUSAL),
-        "and an audience some *other* issuer named must reach the issuer gate: \
-         {cross_issuer}"
+    let cross_issuer = audience_refusal(
+        &h.auth,
+        &h.key_a.sign(&h.key_a.claims(&h.iss_a, AUD_B)),
+        &h.iss_a,
+        AUD_B,
+    )
+    .await;
+    assert_eq!(
+        outside.to_string().replace(AUD_OUTSIDE, AUD_B),
+        cross_issuer.to_string(),
+        "the two gates give one message, apart from the audience"
     );
 }
 
@@ -367,7 +403,7 @@ async fn a_shared_kid_does_not_make_one_issuers_key_another_s() {
          issuer's key: {reason}"
     );
     assert!(
-        !reason.contains(PER_ISSUER_REFUSAL),
+        !reason.contains(AUDIENCE_REFUSAL),
         "and not the audience layer, which would mean the audience gate is doing \
          work that key selection should have done: {reason}"
     );
@@ -416,8 +452,20 @@ async fn both_issuers_are_verified_by_their_own_keys_at_the_same_time() {
 
     // Each issuer holds only its own audience: not one shared set both happen to
     // satisfy, which is what the flat list used to be.
-    refusal(&h.auth, &h.key_a.sign(&h.key_a.claims(&h.iss_a, AUD_B))).await;
-    refusal(&h.auth, &h.key_b.sign(&h.key_b.claims(&h.iss_b, AUD_A))).await;
+    audience_refusal(
+        &h.auth,
+        &h.key_a.sign(&h.key_a.claims(&h.iss_a, AUD_B)),
+        &h.iss_a,
+        AUD_B,
+    )
+    .await;
+    audience_refusal(
+        &h.auth,
+        &h.key_b.sign(&h.key_b.claims(&h.iss_b, AUD_A)),
+        &h.iss_b,
+        AUD_A,
+    )
+    .await;
 }
 
 // ── `azp` narrows the same token further, and only that token ────────────────
@@ -456,16 +504,16 @@ async fn a_configured_azp_admits_one_client_and_refuses_the_rest() {
     // And B's audience stays out of reach for A's key, whether or not the
     // client is the trusted one. So configuring `azp` did not open a second way
     // in.
-    let cross = refusal(
+    // `audience_refusal` checks the variant, and only an audience gate
+    // gives it: the audience layer answers before `azp` is consulted, so a
+    // trusted client cannot carry another issuer's audience.
+    audience_refusal(
         &h.auth,
         &h.key_a.sign(&token_claims(&h.iss_a, AUD_B, Some(CLIENT))),
+        &h.iss_a,
+        AUD_B,
     )
     .await;
-    assert!(
-        cross.to_string().contains(PER_ISSUER_REFUSAL),
-        "the audience layer must answer before `azp` is consulted, so a trusted \
-         client cannot carry another issuer's audience: {cross}"
-    );
 }
 
 #[tokio::test]
@@ -696,7 +744,10 @@ async fn a_lone_issuer_naming_its_own_audience_boots_and_authenticates() {
         .authenticate(&key.sign(&key.claims(&iss, AUD_OUTSIDE)))
         .await
         .expect_err("an audience no issuer named is still refused");
-    assert!(matches!(err, AuthError::InvalidToken(_)), "{err:?}");
+    assert!(
+        matches!(err, AuthError::AudienceNotAccepted { .. }),
+        "{err:?}"
+    );
 }
 
 #[test]

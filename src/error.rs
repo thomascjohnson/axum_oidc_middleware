@@ -8,13 +8,28 @@
 //! **not** a `401`: returning `401` for a Keycloak outage tells the client to
 //! throw away a perfectly good token and log the user out. Those become `503`.
 //!
+//! A genuine token for a different audience is **not** a `401` either. The
+//! token is good, so a new token for the same client gets the same refusal.
+//! [`AuthError::AudienceNotAccepted`] becomes a `403` with the RFC 6750
+//! `insufficient_scope` code, which tells the client to stop retrying.
+//!
 //! [rfc]: https://datatracker.ietf.org/doc/html/rfc6750#section-3
+
+use std::fmt;
 
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
+use crate::types::{Audience, IssuerUrl};
+use crate::validator::aud_hint;
+
 /// Why a request was not authenticated.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+///
+/// The enum is `#[non_exhaustive]`, so a later release can add a variant
+/// without a breaking change. A `match` outside this crate needs a wildcard
+/// arm. Treat an unknown variant as a refusal.
+#[derive(Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum AuthError {
     /// No `Authorization` header at all.
     #[error("missing bearer token")]
@@ -26,13 +41,45 @@ pub enum AuthError {
     NotBearer,
 
     /// The token was well-formed but is not trusted: bad signature, unknown or
-    /// mismatched `iss`, missing or mismatched `aud`, expired, unknown `kid`,
-    /// or a disallowed `alg`.
+    /// mismatched `iss`, expired, unknown `kid`, or a disallowed `alg`.
     ///
     /// The payload is a short, safe reason. It never contains the token itself
     /// and never contains key material.
     #[error("invalid token: {0}")]
     InvalidToken(String),
+
+    /// The token is genuine, but it is not for this API.
+    ///
+    /// The signature, the issuer, and the expiry all passed before the crate
+    /// makes this refusal. So the token comes from a trusted issuer, and a
+    /// client of that issuer holds it legitimately. The only fault is `aud`:
+    /// it names no audience the issuer is trusted for here, or it is absent.
+    ///
+    /// A caller can use this variant to tell "a real client that this API does
+    /// not permit" from "a bad token", without reading the message text.
+    ///
+    /// The response is `403` with `error=insufficient_scope`, not `401`. See
+    /// [`IntoResponse`](#impl-IntoResponse-for-AuthError).
+    ///
+    /// The variant is `#[non_exhaustive]`: only this crate builds it, and a
+    /// pattern needs `..`, so a later release can add a field.
+    #[error("{}", audience_refusal(.issuer, .audiences))]
+    #[non_exhaustive]
+    AudienceNotAccepted {
+        /// The issuer that signed the token. It is a configured issuer, and
+        /// its key verified the signature.
+        ///
+        /// Boxed, because an `IssuerUrl` holds a parsed URL beside its text.
+        /// Inline, it makes every `Result<_, AuthError>` in the crate larger.
+        issuer: Box<IssuerUrl>,
+        /// Every `aud` value the token named, in the order of the token. Empty
+        /// when the token has no `aud` claim, or an empty one.
+        ///
+        /// The list can be long: a token can carry many RFC 8707 resource
+        /// indicators. `Display` and `Debug` show only the first three and
+        /// a count. Bound it the same way before you log it yourself.
+        audiences: Vec<Audience>,
+    },
 
     /// The identity provider could not be consulted, or has no usable keys.
     /// The token may well be valid. This is our problem, not the caller's.
@@ -53,6 +100,10 @@ impl AuthError {
             // The request itself was malformed: no usable credentials sent.
             Self::MissingToken | Self::NotBearer => Some("invalid_request"),
             Self::InvalidToken(_) => Some("invalid_token"),
+            // RFC 6750 §3.1: the token is valid, and the request needs more
+            // than it grants. A new token for the same client gets the same
+            // answer, so `invalid_token` would send it into a refresh loop.
+            Self::AudienceNotAccepted { .. } => Some("insufficient_scope"),
             // A 503 is not an OAuth error, and RFC 6750 has no code for "our
             // identity provider is down". A `WWW-Authenticate` there would
             // invite the client to refresh a token that does not need
@@ -65,6 +116,49 @@ impl AuthError {
     /// nothing about their credentials is wrong.
     pub fn retryable(&self) -> bool {
         matches!(self, Self::ProviderUnavailable(_))
+    }
+}
+
+/// The message of [`AuthError::AudienceNotAccepted`].
+///
+/// The list of audiences goes through [`aud_hint`], so a token with hundreds
+/// of audiences gives a short message. See there for why that bound matters.
+fn audience_refusal(issuer: &IssuerUrl, audiences: &[Audience]) -> String {
+    if audiences.is_empty() {
+        format!("token from issuer `{issuer}` names no audience")
+    } else {
+        format!(
+            "`aud` {} is not an audience issuer `{issuer}` is trusted for here",
+            aud_hint(audiences)
+        )
+    }
+}
+
+/// Written by hand, so that `Debug` stays bounded.
+///
+/// A derived `Debug` prints every entry of
+/// [`AuthError::AudienceNotAccepted::audiences`]. `authenticate` logs its error
+/// with `Debug`, and a genuine token can carry hundreds of audiences. This
+/// impl prints the same bounded text as `Display` for that list. Every other
+/// variant prints as a derived impl would.
+impl fmt::Debug for AuthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingToken => f.write_str("MissingToken"),
+            Self::NotBearer => f.write_str("NotBearer"),
+            Self::InvalidToken(reason) => f.debug_tuple("InvalidToken").field(reason).finish(),
+            Self::AudienceNotAccepted {
+                issuer, audiences, ..
+            } => f
+                .debug_struct("AudienceNotAccepted")
+                .field("issuer", issuer)
+                .field("audiences", &aud_hint(audiences))
+                .finish(),
+            Self::ProviderUnavailable(reason) => {
+                f.debug_tuple("ProviderUnavailable").field(reason).finish()
+            }
+            Self::Configuration(reason) => f.debug_tuple("Configuration").field(reason).finish(),
+        }
     }
 }
 
@@ -176,6 +270,7 @@ impl IntoResponse for AuthError {
             Self::MissingToken | Self::NotBearer | Self::InvalidToken(_) => {
                 StatusCode::UNAUTHORIZED
             }
+            Self::AudienceNotAccepted { .. } => StatusCode::FORBIDDEN,
             Self::ProviderUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Configuration(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -196,6 +291,9 @@ impl IntoResponse for AuthError {
         if let Some(code) = self.rfc6750_code() {
             let detail = match &self {
                 Self::InvalidToken(reason) => format!(", error_description={}", quote(reason)),
+                Self::AudienceNotAccepted { .. } => {
+                    format!(", error_description={}", quote(&self.to_string()))
+                }
                 _ => String::new(),
             };
             // RFC 6750 says the `error` parameter on a response to an
@@ -550,6 +648,86 @@ mod tests {
         // readable.
         let quoted = quote("bad kid \"k\u{00e9}\"");
         assert_eq!(quoted, r#""bad kid \"k?\"""#);
+    }
+
+    // ── A genuine token for another audience ─────────────────────────────────
+
+    /// An audience refusal, from one issuer, naming `count` audiences.
+    fn audience_refusal(count: usize) -> AuthError {
+        AuthError::AudienceNotAccepted {
+            issuer: Box::new(IssuerUrl::parse("https://sso.example/realms/main").expect("a URL")),
+            audiences: (0..count)
+                .map(|n| Audience::new(format!("api-{n}")).expect("an audience"))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn an_audience_refusal_is_a_403_insufficient_scope() {
+        // The token is genuine. A 401 `invalid_token` tells the client to get
+        // a new one, and the new one gets the same refusal: a refresh loop.
+        // RFC 6750 §3.1 pairs `insufficient_scope` with 403.
+        let error = audience_refusal(1);
+        assert!(!error.retryable(), "the same request gets the same answer");
+        assert_eq!(
+            error.clone().into_response().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let challenge = challenge(error).expect("a refused token gets a challenge");
+        assert_eq!(
+            challenge,
+            "Bearer error=insufficient_scope, error_description=\"`aud` api-0 is not an \
+             audience issuer `https://sso.example/realms/main` is trusted for here\""
+        );
+    }
+
+    #[test]
+    fn an_audience_refusal_with_no_audience_says_so() {
+        assert_eq!(
+            audience_refusal(0).to_string(),
+            "token from issuer `https://sso.example/realms/main` names no audience"
+        );
+    }
+
+    /// `authenticate` logs its error with `Debug`, and a genuine token can
+    /// carry hundreds of audiences. A derived `Debug` would print all of them.
+    #[test]
+    fn debug_of_an_audience_refusal_is_bounded() {
+        let debug = format!("{:?}", audience_refusal(500));
+        assert!(debug.contains("+497 more"), "the count is shown: {debug}");
+        assert!(!debug.contains("api-100"), "the list is not: {debug}");
+        assert!(debug.len() < 200, "bounded: {} bytes", debug.len());
+    }
+
+    /// The hand-written `Debug` prints every other variant as a derived impl
+    /// would, so a log line reads the same as before 0.5.0.
+    #[test]
+    fn debug_of_every_other_variant_matches_the_derived_shape() {
+        let cases = [
+            (AuthError::MissingToken, "MissingToken"),
+            (AuthError::NotBearer, "NotBearer"),
+            (
+                AuthError::InvalidToken("bad".into()),
+                "InvalidToken(\"bad\")",
+            ),
+            (
+                AuthError::ProviderUnavailable("down".into()),
+                "ProviderUnavailable(\"down\")",
+            ),
+            (
+                AuthError::Configuration("odd".into()),
+                "Configuration(\"odd\")",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(format!("{error:?}"), expected);
+        }
+        assert_eq!(
+            format!("{:?}", audience_refusal(2)),
+            "AudienceNotAccepted { issuer: https://sso.example/realms/main, \
+             audiences: \"api-0, api-1\" }"
+        );
     }
 
     #[test]

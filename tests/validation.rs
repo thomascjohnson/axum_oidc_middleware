@@ -268,7 +268,15 @@ async fn rejects_a_token_minted_for_another_client() {
         .authenticate(&key.sign(&key.claims(&h.iss, "some-other-service")))
         .await
         .expect_err("another client's token is refused");
-    assert!(matches!(err, AuthError::InvalidToken(_)), "{err:?}");
+    match err {
+        AuthError::AudienceNotAccepted {
+            issuer, audiences, ..
+        } => {
+            assert_eq!(issuer.as_str(), h.iss, "the issuer that signed the token");
+            assert_eq!(audiences, vec!["some-other-service".to_owned()]);
+        }
+        other => panic!("a genuine token for another audience, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -279,10 +287,143 @@ async fn rejects_a_token_with_no_audience_at_all() {
     let mut claims = key.claims(&h.iss, AUDIENCE);
     claims.as_object_mut().expect("claims object").remove("aud");
 
+    let err = h
+        .auth
+        .authenticate(&key.sign(&claims))
+        .await
+        .expect_err("a token that names no audience cannot be ours");
+    match &err {
+        AuthError::AudienceNotAccepted {
+            issuer, audiences, ..
+        } => {
+            assert_eq!(issuer.as_str(), h.iss, "the issuer that signed the token");
+            assert!(audiences.is_empty(), "no `aud`, so no audiences: {err:?}");
+        }
+        other => panic!("a genuine token with no `aud`, got {other:?}"),
+    }
     assert!(
-        h.auth.authenticate(&key.sign(&claims)).await.is_err(),
-        "a token that names no audience cannot be ours"
+        err.to_string().contains("names no audience"),
+        "the message says what is absent: {err}"
     );
+}
+
+/// `AudienceNotAccepted` means "genuine, from a trusted issuer, in date". So
+/// every other fault must win over a wrong or absent `aud`. A token that is
+/// both forged and for another audience is a forgery, not a refused client.
+///
+/// Each case pairs a bad audience with one other fault, and must give
+/// `InvalidToken`. Without this order a caller would answer a forged token
+/// with a 403 that tells the forger the signature was fine.
+#[tokio::test]
+async fn every_other_fault_wins_over_a_bad_audience() {
+    let key = TestKey::generate("k1");
+    let h = Harness::start(std::slice::from_ref(&key)).await;
+
+    // Same `kid` as the published key, a different private key. The key
+    // lookup succeeds, and the signature check refuses it.
+    let impostor = TestKey::generate("k1");
+    let forged_wrong_aud = impostor.sign(&impostor.claims(&h.iss, "another-service"));
+    let mut forged_no_aud = impostor.claims(&h.iss, AUDIENCE);
+    forged_no_aud
+        .as_object_mut()
+        .expect("claims object")
+        .remove("aud");
+
+    let mut expired_wrong_aud = key.claims(&h.iss, "another-service");
+    expired_wrong_aud["exp"] = serde_json::json!(now() - 3600);
+    let mut expired_no_aud = key.claims(&h.iss, AUDIENCE);
+    expired_no_aud["exp"] = serde_json::json!(now() - 3600);
+    expired_no_aud
+        .as_object_mut()
+        .expect("claims object")
+        .remove("aud");
+
+    let cases = [
+        (
+            "a bad signature and a wrong `aud`",
+            forged_wrong_aud,
+            "signature",
+        ),
+        (
+            "a bad signature and no `aud`",
+            impostor.sign(&forged_no_aud),
+            "signature",
+        ),
+        (
+            "an expired token and a wrong `aud`",
+            key.sign(&expired_wrong_aud),
+            "expired",
+        ),
+        (
+            "an expired token and no `aud`",
+            key.sign(&expired_no_aud),
+            "expired",
+        ),
+    ];
+    for (case, token, names) in cases {
+        let err = h
+            .auth
+            .authenticate(&token)
+            .await
+            .expect_err("a token with two faults is refused");
+        assert!(
+            matches!(err, AuthError::InvalidToken(_)),
+            "{case}: the other fault comes first, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains(names),
+            "{case}: the refusal names the fault that came first: {err}"
+        );
+    }
+}
+
+/// An `aud` that is present but names nothing gets the same typed refusal as
+/// an absent one: `[]` and `null` both say who the token is not for.
+#[tokio::test]
+async fn an_empty_or_null_audience_is_an_audience_refusal() {
+    let key = TestKey::generate("k1");
+    let h = Harness::start(std::slice::from_ref(&key)).await;
+
+    for aud in [serde_json::json!([]), serde_json::Value::Null] {
+        let mut claims = key.claims(&h.iss, AUDIENCE);
+        claims["aud"] = aud.clone();
+
+        let err = h
+            .auth
+            .authenticate(&key.sign(&claims))
+            .await
+            .expect_err("an `aud` that names nothing is refused");
+        match err {
+            AuthError::AudienceNotAccepted { audiences, .. } => {
+                assert!(audiences.is_empty(), "`aud` {aud}: {audiences:?}");
+            }
+            other => panic!("`aud` {aud}: a genuine token for no audience, got {other:?}"),
+        }
+    }
+}
+
+/// A string `aud`, as Google sends it, is reported as a one-element list. The
+/// union gate is the one that refuses it here, so this is the path that reads
+/// `aud` again from the payload.
+#[tokio::test]
+async fn a_string_audience_is_reported_as_a_one_element_list() {
+    let key = TestKey::generate("k1");
+    let h = Harness::start(std::slice::from_ref(&key)).await;
+
+    let mut claims = key.claims(&h.iss, AUDIENCE);
+    claims["aud"] = serde_json::json!("another-service");
+
+    let err = h
+        .auth
+        .authenticate(&key.sign(&claims))
+        .await
+        .expect_err("another service's token is refused");
+    match err {
+        AuthError::AudienceNotAccepted { audiences, .. } => {
+            assert_eq!(audiences, vec!["another-service".to_owned()]);
+        }
+        other => panic!("a genuine token for another audience, got {other:?}"),
+    }
 }
 
 #[test]
@@ -926,7 +1067,10 @@ async fn rejects_a_validly_signed_token_that_omits_a_required_claim() {
     let key = TestKey::generate("k1");
     let h = Harness::start(std::slice::from_ref(&key)).await;
 
-    for claim in ["aud", "exp"] {
+    // `aud` is not in this list. A token without it is genuine and for no
+    // audience, so it is `AudienceNotAccepted`. See
+    // `rejects_a_token_with_no_audience_at_all`.
+    for claim in ["exp", "sub"] {
         let mut claims = key.claims(&h.iss, AUDIENCE);
         claims.as_object_mut().expect("claims object").remove(claim);
 

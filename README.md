@@ -65,7 +65,7 @@ audience example-api
 
 no credential                -> 401  Bearer error=invalid_request
 token for this audience      -> 200  hello user-123@http://127.0.0.1:61735/realms/demo
-token for another audience   -> 401  Bearer error=invalid_token, error_description="`aud` does not name an accepted audience (InvalidAudience)"
+token for another audience   -> 403  Bearer error=insufficient_scope, error_description="`aud` someone-elses-api is not an audience issuer `http://127.0.0.1:61735/realms/demo` is trusted for here"
 token from another issuer    -> 401  Bearer error=invalid_token, error_description="untrusted issuer `https://issuer.example/realms/demo`"
 token after key withdrawal   -> 200
 
@@ -79,7 +79,8 @@ damage instead.
 
 `cargo run --example optional_auth` covers the other shape. Under one layer, one
 route accepts anonymous callers and another route refuses them. That example
-also covers a forged token, which produces `401` instead of an anonymous pass.
+also covers a token for another audience, which produces `403` instead of an
+anonymous pass.
 
 `cargo run --example quickstart` runs the deployment-shaped server. It reads
 `OIDC_ISSUERS` and `OIDC_AUDIENCE`, and it refuses to start if an issuer will not
@@ -119,6 +120,10 @@ No log level prints the bearer token or its signature. `TRACE` logs `sub`@`iss`,
   actually verified the signature.
 - You cannot turn audience verification off. Once you trust a second issuer,
   each issuer must have its own audience list.
+- A genuine token for another audience is `AuthError::AudienceNotAccepted`, a
+  `403` with `error=insufficient_scope`. The crate gives that variant only after
+  the signature, the issuer, and the expiry passed. Every other refused token is
+  `AuthError::InvalidToken`, a `401`.
 - The crate caps the size of each JWKS response as it streams in. It runs one
   refresh request at a time (single-flight) and rate-limits refreshes. A token
   verification therefore never blocks on a slow issuer.

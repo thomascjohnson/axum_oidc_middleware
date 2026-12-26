@@ -105,7 +105,8 @@
 //!
 //! An *absent* token is optional. An *invalid* token is not. `optional_auth`
 //! rejects a token that is present and fails verification. It returns the same
-//! `401` and `WWW-Authenticate` that `require_auth` gives. It never swallows a
+//! status and `WWW-Authenticate` that `require_auth` gives: `401`, or `403` for
+//! a genuine token for another audience. It never swallows a
 //! bad token into `None`. A client whose token has quietly stopped working
 //! would otherwise see the anonymous answer with a `200` on it. That is the
 //! downgrade this split exists to prevent. A handler that must not run

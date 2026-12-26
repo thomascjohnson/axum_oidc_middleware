@@ -107,7 +107,12 @@ async fn naming_the_api_as_the_audience_locks_out_a_stock_keycloak() {
         .await
         .expect_err(&format!("aud=account does not name {}", API_AUDIENCE));
 
-    assert!(matches!(err, AuthError::InvalidToken(_)), "{err:?}");
+    // Typed: the token is genuine, and only its audience is wrong. A caller
+    // can answer this with a 403 without reading the message.
+    assert!(
+        matches!(err, AuthError::AudienceNotAccepted { .. }),
+        "{err:?}"
+    );
     assert!(
         auth.all_authorized_parties().is_empty(),
         "azp is not checked unless configured"
@@ -179,7 +184,10 @@ async fn azp_never_substitutes_for_the_audience() {
         .authenticate(&token)
         .await
         .expect_err("a trusted azp cannot rescue a wrong aud");
-    assert!(matches!(err, AuthError::InvalidToken(_)), "{err:?}");
+    assert!(
+        matches!(err, AuthError::AudienceNotAccepted { .. }),
+        "{err:?}"
+    );
 
     // And the converse: right audience, unconfigured client.
     let other = keycloak_token(&key, &iss, "a-different-api", Some("not-our-client"));
