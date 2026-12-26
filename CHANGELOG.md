@@ -5,7 +5,7 @@ All notable changes to this crate are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Being
 pre-1.0, a breaking change moves the minor number: `0.1.x` to `0.2.0`.
 
-## Unreleased
+## 0.5.0 - 2026-12-27
 
 ### Added (breaking) — `AuthError::AudienceNotAccepted`, a typed audience refusal
 
