@@ -260,11 +260,10 @@ impl Authenticator {
     fn check_issuer_audience(&self, claims: &Claims) -> Result<(), AuthError> {
         match self.inner.issuer_audiences.get(&claims.iss) {
             Some(accepted) if claims.aud.iter().any(|aud| accepted.contains(aud)) => Ok(()),
-            Some(_) => Err(AuthError::InvalidToken(format!(
-                "`aud` {} is not an audience issuer `{}` is trusted for here",
-                aud_hint(&claims.aud),
-                claims.iss
-            ))),
+            Some(_) => Err(AuthError::AudienceNotAccepted {
+                issuer: Box::new(claims.iss.clone()),
+                audiences: claims.aud.clone(),
+            }),
             None => Err(AuthError::InvalidToken(format!(
                 "no audience is accepted for issuer `{}`",
                 claims.iss
@@ -334,6 +333,8 @@ impl Authenticator {
     /// # Errors
     ///
     /// [`AuthError::InvalidToken`] when the token is not trustworthy,
+    /// [`AuthError::AudienceNotAccepted`] when the token is genuine but its
+    /// `aud` names no audience its issuer is trusted for here,
     /// [`AuthError::ProviderUnavailable`] when the issuer could not be
     /// consulted, [`AuthError::Configuration`] for an unusable algorithm.
     #[tracing::instrument(level = "debug", err(Debug), skip_all)]
@@ -427,7 +428,7 @@ impl Authenticator {
         // `verify` narrows the algorithm list to this key's family. So an
         // `RS256` header naming an EC key fails on the spot. It never reaches
         // an RSA verifier that would have to fail on it anyway.
-        let claims = self.verify(token, &key)?;
+        let claims = self.verify(token, &key, &claimed_iss)?;
 
         // The bundle was chosen by the claimed issuer. Make sure the issuer
         // that actually signed is the same one. `set_issuer` above covers this,
@@ -465,6 +466,24 @@ impl Authenticator {
     /// One `jsonwebtoken` decode: signature over `key`, then `exp`/`nbf`,
     /// `iss` membership, `aud` overlap.
     ///
+    /// # Audience refusals come last, and typed
+    ///
+    /// `jsonwebtoken` checks the signature, then `exp` and `nbf`, then `iss`,
+    /// and `aud` last. So its `InvalidAudience` already means "genuine, from a
+    /// trusted issuer, in date, for another audience". This maps it to
+    /// [`AuthError::AudienceNotAccepted`]. `claimed_iss` is the issuer that
+    /// selected `key`, so it is the issuer whose key verified the signature.
+    ///
+    /// A *missing* `aud` takes one more step. `jsonwebtoken` checks the
+    /// required claims before everything else, and [`Claims`] cannot
+    /// deserialise without `aud`. Either one would refuse a missing `aud`
+    /// before the expiry and issuer checks, as an `InvalidToken`. So `aud` is
+    /// not a required claim in [`base_validation`], and the decode reads the
+    /// payload as a JSON value. When the decode passes and `aud` is absent,
+    /// this refuses the token with an empty audience list. The refusal is the
+    /// same as before 0.5.0. Only its variant and its place in the order
+    /// changed.
+    ///
     /// The algorithm list comes from `key`, which is the only way to reach one
     /// entry of [`FamilyValidations`]. See there for why one list cannot span
     /// families. It is a subset of what the operator configured, and of what
@@ -478,7 +497,12 @@ impl Authenticator {
     ///
     /// Every failure becomes `InvalidToken`. The caller sent something we
     /// cannot trust, which is not the same as our provider being unreachable.
-    fn verify(&self, token: &str, key: &DecodingKey) -> Result<Claims, AuthError> {
+    fn verify(
+        &self,
+        token: &str,
+        key: &DecodingKey,
+        claimed_iss: &IssuerUrl,
+    ) -> Result<Claims, AuthError> {
         let validation = self.inner.validations.for_key(key).ok_or_else(|| {
             // `debug!`, not `warn!`, for the same reason `jwks` logs an
             // unusable `kty` at debug. A client who learns one such `kid`
@@ -495,7 +519,7 @@ impl Authenticator {
             )
         })?;
 
-        jsonwebtoken::decode::<Claims>(token, key, validation)
+        let payload = jsonwebtoken::decode::<serde_json::Value>(token, key, validation)
             .map(|data| data.claims)
             .map_err(|err| {
                 // Name the common kinds so a rejected request is debuggable
@@ -504,7 +528,15 @@ impl Authenticator {
                 let reason = match err.kind() {
                     ErrorKind::ExpiredSignature => "token has expired",
                     ErrorKind::InvalidSignature => "signature does not match the issuer's key",
-                    ErrorKind::InvalidAudience => "`aud` does not name an accepted audience",
+                    ErrorKind::InvalidAudience => {
+                        return match token_audiences(token) {
+                            Ok(audiences) => AuthError::AudienceNotAccepted {
+                                issuer: Box::new(claimed_iss.clone()),
+                                audiences,
+                            },
+                            Err(unreadable) => unreadable,
+                        };
+                    }
                     ErrorKind::InvalidIssuer => "`iss` is not a trusted issuer",
                     ErrorKind::MissingRequiredClaim(claim) => {
                         return AuthError::InvalidToken(format!(
@@ -514,7 +546,20 @@ impl Authenticator {
                     _ => "failed validation",
                 };
                 AuthError::InvalidToken(format!("{reason} ({err})"))
-            })
+            })?;
+
+        // Every check `jsonwebtoken` makes has passed. A `null` `aud` names no
+        // audience either, so it gets the same refusal as an absent one.
+        if payload.get("aud").is_none_or(serde_json::Value::is_null) {
+            return Err(AuthError::AudienceNotAccepted {
+                issuer: Box::new(claimed_iss.clone()),
+                audiences: Vec::new(),
+            });
+        }
+
+        serde_json::from_value::<Claims>(payload).map_err(|err| {
+            AuthError::InvalidToken(format!("required claim is missing or malformed: {err}"))
+        })
     }
 }
 
@@ -653,8 +698,14 @@ fn base_validation(config: &AuthConfig) -> Validation {
     validation.leeway = u64::from(config.leeway.min(crate::config::MAX_LEEWAY_SECS));
     // The audience gate is never off, so `aud` must be present too. It is not
     // enough for it to be correct when it happens to appear.
+    //
+    // `aud` is checked, but it is not in the required list. A required claim
+    // is checked before the signature's claims are, so a missing `aud` would
+    // be refused before `exp` and `iss`, as an `InvalidToken`. `verify`
+    // refuses a missing `aud` itself, after those checks, as
+    // `AudienceNotAccepted`. The token is refused either way.
     validation.validate_aud = true;
-    validation.set_required_spec_claims(&["exp", "aud", "iss"]);
+    validation.set_required_spec_claims(&["exp", "iss"]);
 
     // The multi-issuer rule that matters: a token is only good for the
     // issuer whose keys verified it.
@@ -722,6 +773,41 @@ fn claimed_issuer(token: &str) -> Result<Option<IssuerUrl>, AuthError> {
         }),
         None => Ok(None),
     }
+}
+
+/// Read `aud` from a payload whose signature, `exp`, and `iss` passed, for
+/// [`AuthError::AudienceNotAccepted`].
+///
+/// `jsonwebtoken` returns no claims with an error, so this decodes the payload
+/// again. It runs only on the `InvalidAudience` path, after the signature
+/// passed, so the values are what the issuer signed. An absent or empty `aud`
+/// gives an empty list. The shape rules are the ones [`Claims::aud`] uses: one
+/// string, or an array of strings.
+fn token_audiences(token: &str) -> Result<Vec<Audience>, AuthError> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum AudienceShape {
+        One(String),
+        Many(Vec<String>),
+    }
+
+    #[derive(Deserialize)]
+    struct AudienceOnly {
+        aud: Option<AudienceShape>,
+    }
+
+    let (_, payload, _) = split_three_parts(token)?;
+    let bytes = base64_url_decode(payload)?;
+    let aud = serde_json::from_slice::<AudienceOnly>(&bytes)
+        .map_err(|err| AuthError::InvalidToken(format!("unreadable `aud` claim: {err}")))?
+        .aud;
+
+    let values = match aud {
+        Some(AudienceShape::One(one)) => vec![one],
+        Some(AudienceShape::Many(many)) => many,
+        None => Vec::new(),
+    };
+    Ok(values.into_iter().map(Audience::from_wire).collect())
 }
 
 /// Split a compact JWS into its three segments.
@@ -838,7 +924,7 @@ async fn discover(issuer: &Issuer, allow_http: bool) -> Result<Url, AuthError> {
 /// Three, then the count. Three is enough to spot the `aud`-misconfigured class
 /// by eye. The count matters because "and 497 you are not shown" tells the
 /// operator where to look. One client, or the IdP's whole audience model.
-fn aud_hint(aud: &[Audience]) -> String {
+pub(crate) fn aud_hint(aud: &[Audience]) -> String {
     const SHOWN: usize = 3;
     // `take` rather than `join`: the whole point is to never build the long
     // string, so the bound has to be structural and not a trim afterwards.
@@ -1297,6 +1383,84 @@ mod tests {
         );
     }
 
+    /// The per-issuer gate refuses a genuine token for another audience with
+    /// the typed variant, and the variant carries what the token named.
+    ///
+    /// This calls the gate directly, so the refusal is this gate's and not the
+    /// union gate's. `tests/multi_issuer.rs` proves the same through
+    /// `authenticate`, where both gates give the same answer.
+    #[test]
+    fn the_issuer_gate_refuses_another_audience_with_the_typed_variant() {
+        let jwks_url = Url::parse("https://issuer.example/jwks.json").expect("a JWKS URL");
+        let registry = JwksRegistry::new(
+            [(issuer("https://issuer.example"), jwks_url.clone())],
+            &["RS256".to_owned()],
+            CachePolicy::default(),
+            false,
+        )
+        .expect("one issuer, one algorithm");
+        let config = AuthConfig::empty().with_issuer(
+            Issuer::with_jwks_url("https://issuer.example", jwks_url, ["api"]).expect("an issuer"),
+        );
+        let auth = Authenticator::from_registry(registry, &config);
+
+        let claims = serde_json::from_value::<Claims>(serde_json::json!({
+            "sub": "user-1",
+            "iss": "https://issuer.example",
+            "aud": ["account", "billing"],
+            "exp": 4_000_000_000_i64,
+        }))
+        .expect("claims");
+
+        assert_eq!(
+            auth.check_issuer_audience(&claims),
+            Err(AuthError::AudienceNotAccepted {
+                issuer: Box::new(issuer("https://issuer.example")),
+                audiences: claims.aud.clone(),
+            }),
+        );
+    }
+
+    /// `token_audiences` reads `aud` in each shape the union gate can refuse:
+    /// one string, an array, and an empty array. An absent `aud` never reaches
+    /// it through `verify`, and it still gives an empty list.
+    #[test]
+    fn token_audiences_reads_every_shape_of_aud() {
+        use base64::Engine as _;
+        let token = |payload: serde_json::Value| {
+            let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&payload).expect("JSON"));
+            format!("eyJhbGciOiJSUzI1NiJ9.{encoded}.sig")
+        };
+        let text = |audiences: Vec<Audience>| -> Vec<String> {
+            audiences
+                .iter()
+                .map(|aud| aud.as_str().to_owned())
+                .collect()
+        };
+
+        let one = token_audiences(&token(serde_json::json!({ "aud": "a" }))).expect("a string");
+        assert_eq!(text(one), ["a"]);
+
+        let many =
+            token_audiences(&token(serde_json::json!({ "aud": ["a", "b"] }))).expect("an array");
+        assert_eq!(text(many), ["a", "b"]);
+
+        let empty = token_audiences(&token(serde_json::json!({ "aud": [] }))).expect("empty");
+        assert!(empty.is_empty());
+
+        let absent = token_audiences(&token(serde_json::json!({}))).expect("absent");
+        assert!(absent.is_empty());
+
+        let err = token_audiences(&token(serde_json::json!({ "aud": 7 })))
+            .expect_err("a number is not an audience");
+        assert!(
+            matches!(err, AuthError::InvalidToken(_))
+                && err.to_string().contains("unreadable `aud` claim"),
+            "{err:?}"
+        );
+    }
+
     /// `split_three_parts` counts segments, and only counts them.
     ///
     /// Reached through the public API only in principle: `authenticate` runs
@@ -1506,7 +1670,7 @@ mod tests {
         .expect("sign the token");
 
         let err = auth
-            .verify(&token, &key)
+            .verify(&token, &key, &issuer("https://someone-elses-realm.example"))
             .expect_err("a key this API trusts does not vouch for that issuer");
 
         assert!(

@@ -183,6 +183,18 @@ async fn public() -> &'static str {
 /// pass. Assert status, body, and challenge together, in one place, so no test
 /// can forget the body.
 async fn assert_refused_not_anonymous(response: reqwest::Response, header: &str) -> String {
+    assert_refused_with(response, header, StatusCode::UNAUTHORIZED).await
+}
+
+/// [`assert_refused_not_anonymous`], for a refusal whose status is not `401`.
+///
+/// A genuine token for another audience is a `403`. It is still a refusal,
+/// and it still must not become an anonymous caller.
+async fn assert_refused_with(
+    response: reqwest::Response,
+    header: &str,
+    expected: StatusCode,
+) -> String {
     let status = response.status();
     // Read as an option, not `expect`. If the middleware swallowed the
     // verification error, the response is a `200` with no challenge at all.
@@ -200,13 +212,13 @@ async fn assert_refused_not_anonymous(response: reqwest::Response, header: &str)
         "`{header}` was accepted with a `200` and body {body:?}: a credential that was sent and \
          could not be verified must never become an anonymous caller"
     );
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "`{header}` is a 401");
+    assert_eq!(status, expected, "`{header}` is a {expected}");
     assert_ne!(
         body, "anonymous",
         "the handler served the anonymous path for `{header}`"
     );
 
-    challenge.expect("a 401 must carry a challenge")
+    challenge.expect("a refusal of a credential must carry a challenge")
 }
 
 // ── Absent is optional ───────────────────────────────────────────────────────
@@ -325,7 +337,12 @@ async fn a_token_for_another_audience_is_refused_not_anonymised() {
     );
     let response = server.post("/optional", Some(&header)).await;
 
-    assert_refused_not_anonymous(response, "another service's token").await;
+    let challenge =
+        assert_refused_with(response, "another service's token", StatusCode::FORBIDDEN).await;
+    assert!(
+        challenge.starts_with("Bearer error=insufficient_scope"),
+        "a genuine token for another audience is `insufficient_scope`: {challenge:?}"
+    );
 }
 
 // ── Present and malformed: rejected, on purpose ──────────────────────────────
